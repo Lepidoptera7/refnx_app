@@ -375,8 +375,16 @@ class Analysis:
 
 
     # -------------------------------------------------------------- figures
-    def refl_fig(self):
-        return reflectivity_figure(self.data, self.model)
+    def refl_fig(self, current=None):
+        fig = reflectivity_figure(self.data, self.model)
+        layout = (current or {}).get("layout", {})
+        for axis in ("xaxis", "yaxis"):
+            settings = layout.get(axis, {})
+            # Only keep ranges the user set by zooming or panning
+            if settings.get("autorange") is False and settings.get("range"):
+                fig.update_layout(
+                    {axis: {"range": settings["range"], "autorange": False}})
+        return fig
 
     def sld_fig(self):
         return sld_figure(self.structure)
@@ -607,12 +615,12 @@ class Analysis:
         return (no_update, no_update, status, *([no_update] * 5),
                 *([[no_update] * n] * 4), *extra)
 
-    def _refresh(self, show_all=False):
+    def _refresh(self, show_all=False, current=None):
         """Everything on the page that depends on the current model state."""
         params = list(self.parameter_definitions.values())
         m = self.model
         return (
-            self.refl_fig(), self.sld_fig(),
+            self.refl_fig(current), self.sld_fig(),
             self.chi_text(), f"{m.scale.value:.2f}",
             f"{m.bkg.value:.2e}", f"{m.dq.value:.2f}",
             self.parameter_table(show_all),
@@ -683,8 +691,9 @@ class Analysis:
                       Output(I("dq-value"), "children", allow_duplicate=True),
                       Input(P("fit-value"), "value"),
                       State(P("fit-value"), "id"),
+                      State(I("reflectivity-graph"), "figure"),
                       prevent_initial_call=True)
-        def preview_model(values, ids):
+        def preview_model(values, ids, current_figure):
             """Live preview: apply edited values to the model and redraw."""
             if any(v is None for v in values):
                 return (no_update,) * 6
@@ -697,7 +706,7 @@ class Analysis:
             if not changed:      # boxes already match (e.g. just filled by a fit)
                 return (no_update,) * 6
             m = self.model
-            return (self.refl_fig(), self.sld_fig(), self.chi_text(),
+            return (self.refl_fig(current_figure), self.sld_fig(), self.chi_text(),
                     f"{m.scale.value:.2f}", f"{m.bkg.value:.2e}", f"{m.dq.value:.2f}")
 
         @app.callback(Output(I("parameter-table-container"), "children", allow_duplicate=True),
@@ -705,20 +714,6 @@ class Analysis:
                       prevent_initial_call=True)
         def toggle_layers(show_layers):
             return self.parameter_table("all" in (show_layers or []))
-
-        @app.callback(
-            *self._dash_outputs(duplicate=False),
-            Input(I("fit-button"), "n_clicks"),
-            State(P("fit-value"), "value"), State(P("fit-value"), "id"),
-            State(P("fit-lower"), "value"), State(P("fit-upper"), "value"),
-            State(P("fit-vary"), "value"),
-            State(I("show-all-layers"), "value"),
-            State(I("apply-all-fit"), "value"),
-            prevent_initial_call=True,
-            running=[(Output(I("fit-popup"), "style"), POPUP_ON, {"display": "none"}),
-                     (Output(I("fit-button"), "disabled"), True, False),
-                     (Output(I("cancel-fit"), "disabled"), False, False)],
-        )
 
         @app.callback(Output(self.signal_id, "data", allow_duplicate=True),
                       Input(I("chi-square-value"), "children"),
@@ -728,7 +723,22 @@ class Analysis:
         def chi_changed(*_):
             return time.time()
 
-        def run_fit(n_clicks, values, ids, lowers, uppers, varys, show_layers, apply_all):
+        @app.callback(
+            *self._dash_outputs(duplicate=False),
+            Input(I("fit-button"), "n_clicks"),
+            State(P("fit-value"), "value"), State(P("fit-value"), "id"),
+            State(P("fit-lower"), "value"), State(P("fit-upper"), "value"),
+            State(P("fit-vary"), "value"),
+            State(I("show-all-layers"), "value"),
+            State(I("apply-all-fit"), "value"),
+            State(I("reflectivity-graph"), "figure"),
+            prevent_initial_call=True,
+            running=[(Output(I("fit-popup"), "style"), POPUP_ON, {"display": "none"}),
+                     (Output(I("fit-button"), "disabled"), True, False),
+                     (Output(I("cancel-fit"), "disabled"), False, False)],
+        )
+        def run_fit(n_clicks, values, ids, lowers, uppers,
+                    varys, show_layers, apply_all, current_figure):
             if not n_clicks:
                 return self._unchanged()
             if self.objective is None:
@@ -753,7 +763,7 @@ class Analysis:
                     note = f" Fit {len(targets)} tabs." if len(targets) > 1 else ""
                     status = f"Fit completed successfully. {note}"
 
-                r = self._refresh("all" in (show_layers or []))
+                r = self._refresh("all" in (show_layers or []), current_figure)
                 return *r[:2], status, *r[2:]
             except Exception as error:
                 dash_logger.exception("Fit failed")
@@ -766,9 +776,11 @@ class Analysis:
             State(I("load-parameter-file"), "filename"),
             State(I("show-all-layers"), "value"),
             State(I("apply-all-params"), "value"),
+            State(I("reflectivity-graph"), "figure"),
             prevent_initial_call=True,
         )
-        def load_parameters(contents, filename, show_layers, apply_all):
+        def load_parameters(contents, filename,
+                            show_layers, apply_all, current_figure):
             if contents is None:
                 return self._unchanged(extra=(no_update,))
             try:
@@ -783,8 +795,8 @@ class Analysis:
                     a.apply_parameters(parameters)
 
                 note = f" Applied to {len(targets)} tabs." if len(targets) > 1 else ""
-                r = self._refresh()
-                return *r[:2], f"Loaded parameters from {filename}.", *r[2:], None
+                r = self._refresh("all" in (show_layers or []), current_figure)
+                return *r[:2], f"Loaded parameters from {filename}.{note}.", *r[2:], None
             except Exception:
                 dash_logger.exception("Parameter loading failed")
                 return self._unchanged("Parameter loading failed. See dash_debug.log.",
@@ -873,13 +885,18 @@ class TabbedAnalysis:
                          "fontWeight": "bold"})
         return base
 
+    def _button_children(self, label, analysis, selected):
+        chi = analysis.chi_label()
+        return [label, html.Span(chi, style=self._chi_style(selected))]
+
+    def _chi_style(self, selected=False):
+        return {"fontSize": "0.7em", "marginLeft": "8px",
+                "color": "#000000" if selected else "#9A9A9A"}
+
     def layout(self):
         buttons = [
             html.Button(
-                [label,
-                 html.Span(a.chi_label(),
-                           id={"type": self.cid("tab-chi"), "label": label},
-                           style={"fontSize": "0.7em", "color": "#9A9A9A", "marginLeft": "8px"})],
+                self._button_children(label, a, label == self.labels[0]),
                 id={"type": self.cid("tab"), "label": label}, n_clicks=0,
                 style=self._button_style(label == self.labels[0]))
             for label, a in self.analyses.items()]
@@ -898,7 +915,6 @@ class TabbedAnalysis:
             analysis.register(app)
 
         tab_id = {"type": self.cid("tab"), "label": ALL}
-        chi_id = {"type": self.cid("tab-chi"), "label": ALL}
 
         @app.callback(Output(self.cid("selected"), "data"),
                       Input(tab_id, "n_clicks"),
@@ -908,26 +924,22 @@ class TabbedAnalysis:
                 return no_update
             return ctx.triggered_id["label"]
 
-        @app.callback(Output(tab_id, "style"), Input(self.cid("selected"), "data"))
-        def style_tabs(selected):
-            return [self._button_style(item["id"]["label"] == selected)
-                    for item in ctx.outputs_list]
-
         @app.callback(Output(self.cid("tab-content"), "children"),
                       Input(self.cid("selected"), "data"))
         def show_tab(label):
             return self.analyses[label].layout(standalone=False)
 
-        # Chi-square labels: triggered by anything that changes a tab's chi-square
-        triggers = [Input(self.cid("tab-content"), "children")]
-        for a in self.analyses.values():
-            triggers += [Input(a.cid("chi-square-value"), "children"),
-                         Input(a.cid("fit-status"), "children"),
-                         Input(a.cid("data-file-label"), "children")]
-
-        @app.callback(Output(chi_id, "children"),
-                      Input(self.cid("chi-signal"), "data"),
-                      prevent_initial_call=True)
-        def update_chi(_):
-            return [self.analyses[item["id"]["label"]].chi_label()
-                    for item in ctx.outputs_list]
+        @app.callback(Output(tab_id, "style"),
+                      Output(tab_id, "children"),
+                      Input(self.cid("selected"), "data"),
+                      Input(self.cid("chi-signal"), "data"))
+        def refresh_tabs(selected, _signal):
+            items = ctx.outputs_list[0]
+            styles, children = [], []
+            for item in items:
+                label = item["id"]["label"]
+                is_selected = label == selected
+                styles.append(self._button_style(is_selected))
+                children.append(self._button_children(
+                    label, self.analyses[label], is_selected))
+            return styles, children
